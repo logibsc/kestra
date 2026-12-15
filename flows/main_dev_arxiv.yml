@@ -1,0 +1,118 @@
+id: arxiv
+namespace: dev
+description: Orchestrates arXiv extraction, Docling parsing, chunking, txtai embeddings, and Elasticsearch loading.
+
+concurrency:
+  behavior: CANCEL_RUNNING
+  limit: 1
+
+triggers:
+  - id: monthly_schedule
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 0 1 * *"
+
+variables:
+  arxiv_base_url: "https://export.arxiv.org/api/query"
+  search_category: "cs.AI"
+  max_results: 3
+  download_dir: "/tmp/aiplatform/arxiv/downloads"
+  docling_max_pages: 30
+  chunk_size: 600
+  overlap_size: 120
+  min_chunk_size: 150
+  embedding_model: "sentence-transformers/all-MiniLM-L6-v2"
+  es_index: "arxiv_chunks"
+
+tasks:
+  # -------------------------------------------------------------
+  # Step 1: Ensure Elasticsearch index exists with mapping
+  # -------------------------------------------------------------
+  - id: init_elasticsearch_index
+    type: io.kestra.plugin.elasticsearch.Request
+    endpoint: "{{ secret('ELASTICSEARCH_ENDPOINT') }}"
+    username: "{{ secret('ELASTICSEARCH_USERNAME') }}"
+    password: "{{ secret('ELASTICSEARCH_PASSWORD') }}"
+    method: PUT
+    contentType: application/json
+    requestBody: |
+      {
+        "settings": {
+          "number_of_shards": 1,
+          "number_of_replicas": 0,
+          "analysis": {
+            "analyzer": {
+              "arxiv_analyzer": {
+                "type": "custom",
+                "tokenizer": "standard",
+                "filter": ["lowercase", "stop", "snowball"]
+              }
+            }
+          }
+        },
+        "mappings": {
+          "properties": {
+            "title": { "type": "text", "analyzer": "arxiv_analyzer" },
+            "abstract": { "type": "text", "analyzer": "arxiv_analyzer" },
+            "text": { "type": "text", "analyzer": "arxiv_analyzer" },
+            "vector": { "type": "dense_vector", "dims": 384 }
+          }
+        }
+      }
+    responseCheck: |
+      response.statusCode == 200 || response.statusCode == 400
+
+  # -------------------------------------------------------------
+  # Step 2: Query arXiv API and extract metadata
+  # -------------------------------------------------------------
+  - id: extract_arxiv_metadata
+    type: io.kestra.plugin.scripts.python.Script
+    pythonVersion: "3.11"
+    taskRunner:
+      type: io.kestra.plugin.core.runner.Process
+    beforeCommands:
+      - . /app/.venv/bin/activate
+      - export PYTHONPATH=/app/src:/app
+    outputFiles:
+      - papers.json
+    script: |
+      from components.arxiv_extractor import run_kestra_extract_arxiv
+      run_kestra_extract_arxiv(
+          base_url="{{ vars.arxiv_base_url }}",
+          search_category="{{ vars.search_category }}",
+          max_results={{ vars.max_results }},
+      )
+
+  # -------------------------------------------------------------
+  # Step 3: Transform (Docling) -> Chunk -> Embed (txtai)
+  # -------------------------------------------------------------
+  - id: transform_and_embed
+    type: io.kestra.plugin.scripts.python.Script
+    pythonVersion: "3.11"
+    taskRunner:
+      type: io.kestra.plugin.core.runner.Process
+    beforeCommands:
+      - . /app/.venv/bin/activate
+      - export PYTHONPATH=/app/src:/app
+    inputFiles:
+      papers.json: "{{ outputs.extract_arxiv_metadata.outputFiles['papers.json'] }}"
+    outputFiles:
+      - bulk_es.ndjson
+    script: |
+      from components.arxiv_transformer import run_kestra_transform_and_embed
+      run_kestra_transform_and_embed(
+          embedding_model="{{ vars.embedding_model }}",
+          es_index="{{ vars.es_index }}",
+          chunk_size={{ vars.chunk_size }},
+          overlap_size={{ vars.overlap_size }},
+          min_chunk_size={{ vars.min_chunk_size }},
+      )
+
+  # -------------------------------------------------------------
+  # Step 4: Stream and bulk-load documents into Elasticsearch
+  # -------------------------------------------------------------
+  - id: load_to_elasticsearch
+    type: io.kestra.plugin.elasticsearch.Bulk
+    endpoint: "{{ secret('ELASTICSEARCH_ENDPOINT') }}"
+    username: "{{ secret('ELASTICSEARCH_USERNAME') }}"
+    password: "{{ secret('ELASTICSEARCH_PASSWORD') }}"
+    from: "{{ outputs.transform_and_embed.outputFiles['bulk_es.ndjson'] }}"

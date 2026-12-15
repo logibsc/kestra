@@ -1,0 +1,105 @@
+id: gmail
+namespace: dev
+description: Extracts unread Gmail messages, applies text segmentation, generates txtai embeddings, and bulk indexes into Elasticsearch.
+
+concurrency:
+  behavior: CANCEL_RUNNING
+  limit: 1
+
+variables:
+  query: "is:unread"
+  batch_size: 10
+  min_length: 20
+  max_length: 512
+  embedding_model: "sentence-transformers/all-MiniLM-L6-v2"
+  es_index: "gmail_index"
+
+triggers:
+  # Monthly schedule matching the original DAG
+  - id: monthly_schedule
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 0 1 * *"
+
+tasks:
+  # -----------------------------------------------------------------
+  # Step 1: Ensure Elasticsearch index & mapping exist
+  # -----------------------------------------------------------------
+  - id: init_elasticsearch_index
+    type: io.kestra.plugin.elasticsearch.Request
+    endpoint: "{{ secret('ELASTICSEARCH_ENDPOINT') }}"
+    username: "{{ secret('ELASTICSEARCH_USERNAME') }}"
+    password: "{{ secret('ELASTICSEARCH_PASSWORD') }}"
+    method: PUT
+    contentType: application/json
+    requestBody: |
+      {
+        "settings": {
+          "number_of_shards": 1,
+          "number_of_replicas": 0,
+          "analysis": {
+            "analyzer": {
+              "gmail_analyzer": {
+                "type": "custom",
+                "tokenizer": "standard",
+                "filter": ["lowercase", "stop", "snowball"]
+              }
+            }
+          }
+        },
+        "mappings": {
+          "dynamic": true,
+          "properties": {
+            "id": { "type": "keyword" },
+            "source_id": { "type": "keyword" },
+            "source": { "type": "keyword" },
+            "text": { "type": "text", "analyzer": "gmail_analyzer" },
+            "embedding": {
+              "type": "dense_vector",
+              "dims": 384,
+              "index": true,
+              "similarity": "cosine"
+            },
+            "metadata": { "type": "object" }
+          }
+        }
+      }
+    responseCheck: |
+      response.statusCode == 200 || response.statusCode == 400
+
+  # -----------------------------------------------------------------
+  # Step 2: Extract from Gmail -> Segment -> Embed with txtai
+  # -----------------------------------------------------------------
+  - id: extract_segment_and_embed
+    type: io.kestra.plugin.scripts.python.Script
+    pythonVersion: "3.11"
+    taskRunner:
+      type: io.kestra.plugin.core.runner.Process
+    beforeCommands:
+      - . /app/.venv/bin/activate
+      - export PYTHONPATH=/app/src:/app
+    env:
+      GMAIL_CLIENT_ID: "{{ secret('GMAIL_CLIENT_ID') }}"
+      GMAIL_CLIENT_SECRET: "{{ secret('GMAIL_CLIENT_SECRET') }}"
+      GMAIL_REFRESH_TOKEN: "{{ secret('GMAIL_REFRESH_TOKEN') }}"
+    outputFiles:
+      - bulk_gmail.ndjson
+    script: |
+      from components.gmail_pipeline import run_kestra_gmail_pipeline
+      run_kestra_gmail_pipeline(
+          query="{{ vars.query }}",
+          batch_size={{ vars.batch_size }},
+          min_length={{ vars.min_length }},
+          max_length={{ vars.max_length }},
+          embedding_model="{{ vars.embedding_model }}",
+          es_index="{{ vars.es_index }}",
+      )
+
+  # -----------------------------------------------------------------
+  # Step 3: Native Bulk Indexing into Elasticsearch
+  # -----------------------------------------------------------------
+  - id: load_to_elasticsearch
+    type: io.kestra.plugin.elasticsearch.Bulk
+    endpoint: "{{ secret('ELASTICSEARCH_ENDPOINT') }}"
+    username: "{{ secret('ELASTICSEARCH_USERNAME') }}"
+    password: "{{ secret('ELASTICSEARCH_PASSWORD') }}"
+    from: "{{ outputs.extract_segment_and_embed.outputFiles['bulk_gmail.ndjson'] }}"

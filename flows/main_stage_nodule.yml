@@ -22,40 +22,12 @@ tasks:
       type: io.kestra.plugin.core.runner.Process
     beforeCommands:
       - . /app/.venv/bin/activate
+      - export PYTHONPATH=/app/src:/app
     inputFiles:
       pending_response.json: "{{ outputs.fetch_pending_records.body }}"
     script: |
-      import json
-      from kestra import Kestra
-
-      with open("pending_response.json", "r", encoding="utf-8") as f:
-          content = f.read().strip()
-          try:
-              data = json.loads(content) if content else {}
-          except Exception:
-              data = {}
-
-      records = data.get("data", []) if isinstance(data, dict) else []
-      valid_records = []
-      for r in records:
-          staging_id = r.get("staging_record_id") or r.get("id")
-          file_id = r.get("file_id")
-          filename = r.get("attachment_title") or r.get("filename") or str(file_id or "unknown")
-          content_type = (r.get("attachment_content_type") or r.get("content_type") or "").lower()
-
-          if staging_id and file_id:
-              valid_records.append({
-                  "staging_record_id": str(staging_id),
-                  "file_id": str(file_id),
-                  "filename": filename,
-                  "content_type": content_type,
-                  "patient_id": str(r.get("patient_id") or ""),
-                  "encounter_id": str(r.get("encounter_id") or ""),
-                  "service_request_id": str(r.get("service_request_id") or ""),
-              })
-
-      print(f"Total pending: {len(records)}, Valid pending: {len(valid_records)}")
-      Kestra.outputs({"records": valid_records, "has_records": len(valid_records) > 0})
+      from nodule_spotter.pending_records import run_kestra_filter
+      run_kestra_filter("pending_response.json")
   
   # -------------------------------------------------------------------------
   # 3. Process each pending record
@@ -117,6 +89,7 @@ tasks:
           type: io.kestra.plugin.core.runner.Process
         beforeCommands:
           - . /app/.venv/bin/activate
+          - export PYTHONPATH=/app/src:/app
         env:
           ITEM_FILENAME: "{{ fromJson(item.value).filename }}"
           ITEM_CONTENT_TYPE: "{{ fromJson(item.value).content_type }}"
@@ -126,96 +99,8 @@ tasks:
           - "slice_*.npy"
           - "slice_*.png"
         script: |
-          import os
-          from pathlib import Path
-          import numpy as np
-          from PIL import Image
-          from kestra import Kestra
-
-          file_path = Path("downloaded_file")
-          filename = os.getenv("ITEM_FILENAME", "").lower()
-          content_type = os.getenv("ITEM_CONTENT_TYPE", "").lower()
-
-          def is_dicom_file(path: Path) -> bool:
-              if filename.endswith(".dcm") or "dicom" in content_type:
-                  return True
-              with open(path, "rb") as f:
-                  header = f.read(132)
-              return len(header) >= 132 and header[128:132] == b"DICM"
-
-          def is_image_file(path: Path) -> bool:
-              return (
-                  filename.endswith((".png", ".jpg", ".jpeg"))
-                  or "image/png" in content_type
-                  or "image/jpeg" in content_type
-              )
-
-          if is_dicom_file(file_path):
-              import pydicom
-
-              ds = pydicom.dcmread(str(file_path))
-              arr = ds.pixel_array.astype(np.float32)
-
-              slope = float(getattr(ds, "RescaleSlope", 1.0))
-              intercept = float(getattr(ds, "RescaleIntercept", 0.0))
-              arr = arr * slope + intercept
-
-              if arr.ndim == 2:
-                  slices = [arr]
-              elif arr.ndim == 3:
-                  slices = [arr[i] for i in range(arr.shape[0])]
-              else:
-                  raise ValueError(f"Unsupported DICOM pixel_array shape: {arr.shape}")
-
-              slice_files = []
-              slice_png_files = []
-              for idx, sl in enumerate(slices):
-                  out_name = f"slice_{idx:04d}.npy"
-                  np.save(out_name, sl)
-                  slice_files.append(out_name)
-
-                  sl_min, sl_max = float(sl.min()), float(sl.max())
-                  if sl_max > sl_min:
-                      sl_u8 = ((sl - sl_min) / (sl_max - sl_min) * 255.0).astype(np.uint8)
-                  else:
-                      sl_u8 = np.zeros_like(sl, dtype=np.uint8)
-                  png_name = f"slice_{idx:04d}.png"
-                  Image.fromarray(sl_u8).save(png_name)
-                  slice_png_files.append(png_name)
-
-              ps = getattr(ds, "PixelSpacing", None)
-              pixel_spacing_cm = float(ps[0]) / 10.0 if ps and len(ps) >= 1 else None
-              dicom_metadata = {
-                  "pixel_spacing_cm": pixel_spacing_cm,
-                  "slice_thickness": float(getattr(ds, "SliceThickness", 0)) if hasattr(ds, "SliceThickness") else None,
-                  "modality": str(getattr(ds, "Modality", "")),
-                  "study_instance_uid": str(getattr(ds, "StudyInstanceUID", "")),
-                  "series_instance_uid": str(getattr(ds, "SeriesInstanceUID", "")),
-              }
-
-              print(f"Split DICOM '{filename}' into {len(slice_files)} slice(s)")
-              Kestra.outputs({
-                  "is_dicom": True,
-                  "slice_files": slice_files,
-                  "slice_png_files": slice_png_files,
-                  "dicom_metadata": dicom_metadata,
-              })
-          elif is_image_file(file_path):
-              img = Image.open(file_path).convert("L")
-              arr = np.array(img, dtype=np.float32)
-              np.save("slice_0000.npy", arr)
-              img.save("slice_0000.png")
-
-              print(f"Loaded 2D image '{filename}' as 1 slice")
-              Kestra.outputs({
-                  "is_dicom": True,
-                  "slice_files": ["slice_0000.npy"],
-                  "slice_png_files": ["slice_0000.png"],
-                  "dicom_metadata": {},
-              })
-          else:
-              print(f"File '{filename}' is not DICOM/image; redirecting to dev.filenestdev.")
-              Kestra.outputs({"is_dicom": False, "slice_files": [], "slice_png_files": []})
+          from nodule_spotter.dicom_splitter import run_kestra_split
+          run_kestra_split()
 
       - id: route_by_file_type
         type: io.kestra.plugin.core.flow.If
@@ -238,18 +123,14 @@ tasks:
                   type: io.kestra.plugin.core.runner.Process
                 beforeCommands:
                   - . /app/.venv/bin/activate
+                  - export PYTHONPATH=/app/src:/app
                 inputFiles:
                   slice.npy: "{{ outputs.check_and_split_dicom.outputFiles[item.value] }}"
                 outputFiles:
                   - slice_image.npy
                 script: |
-                  from pathlib import Path
-                  import numpy as np
-                  from nodule_spotter.main import load_slice
-
-                  result = load_slice(Path("slice.npy"))
-                  print("Slice loaded:", result.shape)
-                  np.save("slice_image.npy", result)
+                  from nodule_spotter.slice_pipeline import run_kestra_load_slice
+                  run_kestra_load_slice()
 
               - id: run_moe
                 type: io.kestra.plugin.scripts.python.Script
@@ -262,6 +143,7 @@ tasks:
                   type: io.kestra.plugin.core.runner.Process
                 beforeCommands:
                   - . /app/.venv/bin/activate
+                  - export PYTHONPATH=/app/src:/app
                 env:
                   HF_HOME: /root/.cache/huggingface
                   HF_HUB_OFFLINE: "1"
@@ -270,35 +152,8 @@ tasks:
                 outputFiles:
                   - candidates.pkl
                 script: |
-                  import asyncio
-                  import pickle
-                  import numpy as np
-
-                  from kestra import Kestra
-                  from nodule_spotter.detectors import build_detector
-                  from nodule_spotter.moe import MixtureOfExperts
-                  from nodule_spotter.settings import SpotterSettings
-
-                  slice_image = np.load("slice_image.npy")
-                  settings = SpotterSettings.load("{{ vars.moe_config_path }}")
-
-                  detectors = [build_detector(spec) for spec in settings.detectors]
-                  moe = MixtureOfExperts(
-                      detectors,
-                      max_concurrency=settings.max_concurrency,
-                      fail_fast=settings.fail_fast,
-                  )
-
-                  candidates = asyncio.run(moe.run_slice(slice_image, slice_idx=0))
-                  print(f"MoE produced {len(candidates)} raw mask candidate(s)")
-
-                  with open("candidates.pkl", "wb") as f:
-                      pickle.dump(candidates, f)
-
-                  Kestra.outputs({
-                      "num_candidates": len(candidates),
-                      "candidate_sources": [c.source for c in candidates],
-                  })
+                  from nodule_spotter.slice_pipeline import run_kestra_moe
+                  run_kestra_moe("{{ vars.moe_config_path }}")
 
               - id: run_clusterer
                 type: io.kestra.plugin.scripts.python.Script
@@ -311,47 +166,14 @@ tasks:
                   type: io.kestra.plugin.core.runner.Process
                 beforeCommands:
                   - . /app/.venv/bin/activate
+                  - export PYTHONPATH=/app/src:/app
                 inputFiles:
                   candidates.pkl: "{{ outputs.run_moe.outputFiles['candidates.pkl'] }}"
                 outputFiles:
                   - clusters.pkl
                 script: |
-                  import pickle
-                  from kestra import Kestra
-                  from nodule_spotter.clustering import MaskClusterer
-                  from nodule_spotter.settings import SpotterSettings
-
-                  with open("candidates.pkl", "rb") as f:
-                      candidates = pickle.load(f)
-
-                  settings = SpotterSettings.load("{{ vars.moe_config_path }}")
-                  clusterer = MaskClusterer(
-                      eps=settings.clustering.eps,
-                      min_samples=settings.clustering.min_samples,
-                      min_unique_experts=settings.clustering.min_unique_experts,
-                      binarize_threshold=settings.clustering.binarize_threshold,
-                  )
-
-                  clusters = clusterer.cluster(candidates)
-                  print(f"Clusterer generated {len(clusters)} cluster(s)")
-
-                  with open("clusters.pkl", "wb") as f:
-                      pickle.dump(clusters, f)
-
-                  summary = [
-                      {
-                          "cluster_id": c.cluster_id,
-                          "is_noise": c.is_noise,
-                          "sources": c.sources(),
-                          "member_count": len(c.members),
-                      }
-                      for c in clusters
-                  ]
-
-                  Kestra.outputs({
-                      "num_clusters": len(clusters),
-                      "clusters_summary": summary,
-                  })
+                  from nodule_spotter.slice_pipeline import run_kestra_clusterer
+                  run_kestra_clusterer("{{ vars.moe_config_path }}")
 
               - id: run_judging_panel
                 type: io.kestra.plugin.scripts.python.Script
@@ -364,6 +186,7 @@ tasks:
                   type: io.kestra.plugin.core.runner.Process
                 beforeCommands:
                   - . /app/.venv/bin/activate
+                  - export PYTHONPATH=/app/src:/app
                 env:
                   HF_HOME: /root/.cache/huggingface
                   HF_HUB_OFFLINE: "1"
@@ -373,54 +196,8 @@ tasks:
                 outputFiles:
                   - judged.pkl
                 script: |
-                  import asyncio
-                  import pickle
-                  import numpy as np
-                  from kestra import Kestra
-                  from nodule_spotter.settings import SpotterSettings
-                  from nodule_spotter.judging_panel import JudgingPanel, VLMJudge
-                  from nodule_spotter.types import JudgedMask
-
-                  slice_image = np.load("slice_image.npy")
-                  with open("clusters.pkl", "rb") as f:
-                      clusters = pickle.load(f)
-
-                  settings = SpotterSettings.load("{{ vars.moe_config_path }}")
-
-                  judges = [
-                      VLMJudge(
-                          name=j.name,
-                          model=j.spec.litellm_model(temperature=j.temperature),
-                          input_mode=settings.panel.input_mode,
-                      )
-                      for j in settings.panel.judges
-                  ]
-
-                  if judges:
-                      panel = JudgingPanel(judges=judges, accept_threshold=settings.panel.accept_threshold)
-                      judged = asyncio.run(panel.evaluate_all(slice_image, clusters))
-                  else:
-                      judged = [
-                          JudgedMask(
-                              cluster=c,
-                              votes=[],
-                              score=0.0 if c.is_noise else 1.0,
-                              accepted=not c.is_noise,
-                          )
-                          for c in clusters
-                      ]
-
-                  with open("judged.pkl", "wb") as f:
-                      pickle.dump(judged, f)
-
-                  accepted_count = sum(1 for j in judged if j.accepted)
-                  print(f"Judging finished: {accepted_count}/{len(judged)} cluster(s) accepted")
-
-                  Kestra.outputs({
-                      "total_judged": len(judged),
-                      "accepted_count": accepted_count,
-                      "vlm_enabled": bool(judges),
-                  })
+                  from nodule_spotter.slice_pipeline import run_kestra_judging_panel
+                  run_kestra_judging_panel("{{ vars.moe_config_path }}")
 
               - id: select_and_output
                 type: io.kestra.plugin.scripts.python.Script
@@ -433,6 +210,7 @@ tasks:
                   type: io.kestra.plugin.core.runner.Process
                 beforeCommands:
                   - . /app/.venv/bin/activate
+                  - export PYTHONPATH=/app/src:/app
                 inputFiles:
                   candidates.pkl: "{{ outputs.run_moe.outputFiles['candidates.pkl'] }}"
                   judged.pkl: "{{ outputs.run_judging_panel.outputFiles['judged.pkl'] }}"
@@ -440,47 +218,8 @@ tasks:
                   - trace_summary.json
                   - "*.png"
                 script: |
-                  import json
-                  import pickle
-                  from pathlib import Path
-                  from kestra import Kestra
-                  from nodule_spotter.settings import SpotterSettings
-                  from nodule_spotter.pipeline import select_top_masks
-                  from nodule_spotter.types import SpotterOutput
-                  from nodule_spotter.main import save_mask, trace
-
-                  with open("candidates.pkl", "rb") as f:
-                      candidates = pickle.load(f)
-                  with open("judged.pkl", "rb") as f:
-                      judged = pickle.load(f)
-
-                  settings = SpotterSettings.load("{{ vars.moe_config_path }}")
-
-                  final_masks = select_top_masks(judged, max_masks=settings.max_masks)
-
-                  output = SpotterOutput(
-                      slice_idx=0,
-                      final_masks=final_masks,
-                      judged=judged,
-                      raw_candidates=candidates,
-                  )
-
-                  summary_data = trace(output)
-                  Path("trace_summary.json").write_text(json.dumps(summary_data, indent=2), encoding="utf-8")
-
-                  saved_mask_files = []
-                  for k, mask in enumerate(final_masks):
-                      filename = f"slice_mask_{k}.png"
-                      save_mask(mask, Path(filename))
-                      saved_mask_files.append(filename)
-
-                  print(f"Final Output: {len(final_masks)} mask(s) saved: {saved_mask_files}")
-
-                  Kestra.outputs({
-                      "num_final_masks": len(final_masks),
-                      "mask_files": saved_mask_files,
-                      "trace": summary_data,
-                  })
+                  from nodule_spotter.slice_pipeline import run_kestra_select_and_output
+                  run_kestra_select_and_output("{{ vars.moe_config_path }}")
 
               - id: run_sizer
                 type: io.kestra.plugin.scripts.python.Script
@@ -490,58 +229,15 @@ tasks:
                   type: io.kestra.plugin.core.runner.Process
                 beforeCommands:
                   - . /app/.venv/bin/activate
+                  - export PYTHONPATH=/app/src:/app
                 env:
                   MASK_FILES_JSON: "{{ outputs.select_and_output.vars.mask_files | toJson }}"
                   DICOM_PIXEL_SPACING_CM: "{{ outputs.check_and_split_dicom.vars.dicom_metadata.pixel_spacing_cm | default('') }}"
                   FALLBACK_PIXEL_SPACING_CM: "{{ vars.pixel_spacing_cm }}"
                 inputFiles: "{{ outputs.select_and_output.outputFiles }}"
                 script: |
-                  import json
-                  import os
-                  from pathlib import Path
-                  import numpy as np
-                  from PIL import Image
-                  from kestra import Kestra
-                  from nodule_sizer.measure import measure_nodule
-
-                  mask_files = json.loads(os.getenv("MASK_FILES_JSON", "[]"))
-                  dicom_spacing = os.getenv("DICOM_PIXEL_SPACING_CM", "").strip()
-                  fallback_spacing = os.getenv("FALLBACK_PIXEL_SPACING_CM", "0.02806").strip()
-                  spacing = float(dicom_spacing) if dicom_spacing and dicom_spacing != "None" else float(fallback_spacing)
-
-                  measurements = []
-                  for fname in mask_files:
-                      p = Path(fname)
-                      if not p.exists():
-                          continue
-                      result = measure_nodule(p, pixel_spacing_cm=spacing)
-                      if result is None:
-                          continue
-
-                      mask_arr = np.array(Image.open(p).convert("L")) > 127
-                      ys, xs = np.where(mask_arr)
-                      bbox = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())] if len(xs) > 0 else None
-                      center = [round(float(xs.mean()), 2), round(float(ys.mean()), 2)] if len(xs) > 0 else None
-
-                      measurements.append({
-                          "mask_file": fname,
-                          "long_cm": round(result.best_long_cm, 2) if result.best_long_cm else None,
-                          "short_cm": round(result.best_short_cm, 2) if result.best_short_cm else None,
-                          "long_px": round(result.best_long_px, 2),
-                          "short_px": round(result.best_short_px, 2),
-                          "area_px": result.area_px,
-                          "bounding_box": bbox,
-                          "center": center,
-                      })
-
-                  Kestra.outputs({
-                      "has_masks": len(measurements) > 0,
-                      "pixel_spacing_cm": spacing,
-                      "measurements": measurements,
-                      "long_cm": measurements[0]["long_cm"] if measurements else None,
-                      "short_cm": measurements[0]["short_cm"] if measurements else None,
-                      "region": measurements[0]["bounding_box"] if measurements else None,
-                  })
+                  from nodule_spotter.slice_pipeline import run_kestra_sizer
+                  run_kestra_sizer()
 
               - id: run_vlm
                 type: io.kestra.plugin.scripts.python.Script
@@ -551,37 +247,13 @@ tasks:
                   type: io.kestra.plugin.core.runner.Process
                 beforeCommands:
                   - . /app/.venv/bin/activate
+                  - export PYTHONPATH=/app/src:/app
                 env:
                   MEASUREMENTS_JSON: "{{ outputs.run_sizer.vars.measurements | toJson }}"
                   GEMINI_API_KEY: "{{ kv('GEMINI_API_KEY') }}"
                 script: |
-                  import json
-                  import os
-                  from kestra import Kestra
-                  import google.generativeai as genai
-
-                  api_key = os.getenv("GEMINI_API_KEY")
-                  if not api_key:
-                      raise RuntimeError("GEMINI_API_KEY not provided via KV store")
-                  genai.configure(api_key=api_key, transport="rest")
-
-                  measurements = json.loads(os.getenv("MEASUREMENTS_JSON", "[]"))
-                  size_lines = "\n".join(
-                      f"- {m['mask_file']}: long={m['long_cm']} cm, short={m['short_cm']} cm, "
-                      f"bbox={m['bounding_box']}, area={m['area_px']} px"
-                      for m in measurements
-                  )
-                  prompt = (
-                      f"Lung nodule measurements:\n{size_lines}\n\n"
-                      "Write a concise radiology report describing the nodule(s), their size, "
-                      "and any relevant clinical impression."
-                  )
-
-                  model = genai.GenerativeModel("gemini-3.5-flash-lite")
-                  response = model.generate_content(prompt, request_options={"timeout": 60})
-                  text = response.text
-                  print(text)
-                  Kestra.outputs({"vlm_report": text})
+                  from nodule_spotter.slice_pipeline import run_kestra_vlm
+                  run_kestra_vlm()
 
               - id: upload_slice_to_filenest
                 type: io.kestra.plugin.scripts.python.Script
@@ -590,59 +262,17 @@ tasks:
                   type: io.kestra.plugin.core.runner.Process
                 beforeCommands:
                   - . /app/.venv/bin/activate
+                  - export PYTHONPATH=/app/src:/app
                 env:
                   FILENEST_API_URL: "{{ kv('FILENEST_API_URL') }}"
                   FILENEST_API_KEY: "{{ kv('FILENEST_API_KEY') }}"
                   FILENEST_PROJECT_ID: "{{ kv('FILENEST_PROJECT_ID') }}"
                   SLICE_NAME: "{{ item.value }}"
-                inputFiles:
-                  slice.png: "{{ outputs.check_and_split_dicom.outputFiles[item.value | replace({'.npy': '.png'})] }}"
+                  MASK_FILES_JSON: "{{ outputs.select_and_output.vars.mask_files | toJson }}"
+                inputFiles: "{{ outputs.select_and_output.outputFiles | merge({'slice.png': outputs.check_and_split_dicom.outputFiles[item.value | replace({'.npy': '.png'})]}) }}"
                 script: |
-                  import os
-                  import httpx
-                  from pathlib import Path
-                  from kestra import Kestra
-
-                  api_url = os.getenv("FILENEST_API_URL", "").rstrip("/")
-                  api_key = os.getenv("FILENEST_API_KEY", "")
-                  project_id = os.getenv("FILENEST_PROJECT_ID", "")
-                  slice_name = os.getenv("SLICE_NAME", "slice_0000.npy")
-                  png_name = slice_name.replace(".npy", ".png")
-
-                  with open("slice.png", "rb") as f:
-                      raw = f.read()
-
-                  headers = {"Authorization": f"Bearer {api_key}"}
-                  with httpx.Client(timeout=60.0) as client:
-                      init_resp = client.post(
-                          f"{api_url}/v1/projects/{project_id}/files/upload",
-                          headers=headers,
-                          json={
-                              "filename": png_name,
-                              "content_type": "image/png",
-                              "size_bytes": len(raw),
-                          },
-                      )
-                      init_resp.raise_for_status()
-                      init_data = init_resp.json()
-                      file_id = init_data["file_id"]
-                      upload_url = init_data["upload_url"]
-
-                      put_resp = client.put(
-                          upload_url,
-                          content=raw,
-                          headers={"Content-Type": "image/png"},
-                      )
-                      put_resp.raise_for_status()
-
-                      confirm_resp = client.post(
-                          f"{api_url}/v1/projects/{project_id}/files/{file_id}/confirm",
-                          headers=headers,
-                      )
-                      confirm_resp.raise_for_status()
-
-                  print(f"Uploaded {png_name} to FileNest -> file_id={file_id}")
-                  Kestra.outputs({"slice_file_id": str(file_id)})
+                  from nodule_spotter.filenest_uploader import run_kestra_filenest_upload
+                  run_kestra_filenest_upload()
 
               - id: final_output
                 type: io.kestra.plugin.scripts.python.Script
@@ -651,6 +281,7 @@ tasks:
                   type: io.kestra.plugin.core.runner.Process
                 beforeCommands:
                   - . /app/.venv/bin/activate
+                  - export PYTHONPATH=/app/src:/app
                 env:
                   SLICE_NAME: "{{ item.value }}"
                   FILE_ID: "{{ outputs.upload_slice_to_filenest.vars.slice_file_id }}"
@@ -660,51 +291,8 @@ tasks:
                   MEASUREMENTS_JSON: "{{ outputs.run_sizer.vars.measurements | default([]) | toJson }}"
                   VLM_REPORT: "{{ outputs.run_vlm.vars.vlm_report | default('') }}"
                 script: |
-                  import json
-                  import os
-                  from kestra import Kestra
-
-                  slice_name = os.getenv("SLICE_NAME", "")
-                  file_id = os.getenv("FILE_ID", "")
-
-                  trace_data = json.loads(os.getenv("TRACE_JSON", "{}"))
-                  measurements = json.loads(os.getenv("MEASUREMENTS_JSON", "[]"))
-                  summary_text = os.getenv("VLM_REPORT", "")
-
-                  accepted_scores = [
-                      j.get("score") for j in trace_data.get("judged", []) if j.get("accepted")
-                  ]
-                  nodules = []
-                  for idx, m in enumerate(measurements):
-                      nodules.append({
-                          "size_cm": m.get("long_cm"),
-                          "short_cm": m.get("short_cm"),
-                          "long_px": m.get("long_px"),
-                          "short_px": m.get("short_px"),
-                          "area_px": m.get("area_px"),
-                          "bounding_box": m.get("bounding_box"),
-                          "center": m.get("center"),
-                          "mask_file": m.get("mask_file"),
-                          "confidence": accepted_scores[idx] if idx < len(accepted_scores) else None,
-                      })
-
-                  imaging_slice = {
-                      "file_id": file_id,
-                      "summary": summary_text or None,
-                      "nodule": nodules if nodules else None,
-                  }
-
-                  final_payload = {
-                      "slice": slice_name,
-                      "dicom_metadata": json.loads(os.getenv("DICOM_METADATA_JSON", "{}")),
-                      "mask_files": json.loads(os.getenv("MASK_FILES_JSON", "[]")),
-                      "measurements": measurements,
-                      "summary": summary_text,
-                      "imaging_slice": imaging_slice,
-                      "trace": trace_data,
-                  }
-                  print(json.dumps(final_payload, indent=2))
-                  Kestra.outputs(final_payload)
+                  from nodule_spotter.slice_pipeline import run_kestra_final_output
+                  run_kestra_final_output()
 
           - id: aggregate_slices
             type: io.kestra.plugin.scripts.python.Script
@@ -713,34 +301,12 @@ tasks:
               type: io.kestra.plugin.core.runner.Process
             beforeCommands:
               - . /app/.venv/bin/activate
+              - export PYTHONPATH=/app/src:/app
             inputFiles:
               all_slices.json: "{{ loopOutputs(outputs.process_each_slice.outputs, 'slice_payload') | toJson }}"
             script: |
-              import json
-              from kestra import Kestra
-
-              with open("all_slices.json", "r", encoding="utf-8") as f:
-                  all_slices = json.load(f)
-
-              imaging_slices = []
-              summaries = []
-              for item in all_slices:
-                  if not isinstance(item, dict):
-                      continue
-                  img_slice = item.get("imaging_slice")
-                  if img_slice:
-                      imaging_slices.append(img_slice)
-                  s = (item.get("summary") or "").strip()
-                  sname = item.get("slice", "")
-                  if s:
-                      summaries.append(f"[{sname}] {s}")
-
-              overall_summary = "\n\n".join(summaries) if summaries else "No nodules detected."
-              print(f"Aggregated {len(imaging_slices)} slice(s), {len(summaries)} with findings.")
-              Kestra.outputs({
-                  "imaging_slices": imaging_slices,
-                  "overall_summary": overall_summary,
-              })
+              from nodule_spotter.slice_aggregator import run_kestra_aggregate_slices
+              run_kestra_aggregate_slices()
 
           - id: patch_staging_completed
             type: io.kestra.plugin.core.http.Request
@@ -781,3 +347,8 @@ tasks:
       - id: log_revert_status_to_pending
         type: io.kestra.plugin.core.log.Log
         message: "Reverted staging record {{ fromJson(item.value).staging_record_id }} back to pending after failure (status={{ outputs.revert_status_to_pending.code }})"
+
+triggers:
+  - id: hourly_schedule
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 * * * *"

@@ -25,6 +25,10 @@ tasks:
     options:
       allowFailed: true
 
+  - id: log_fetch_pending_records
+    type: io.kestra.plugin.core.log.Log
+    message: "Fetched pending records (status={{ outputs.fetch_pending_records.code }})"
+
   - id: filter_pending_records
     type: io.kestra.plugin.scripts.python.Script
     pythonVersion: "3.11"
@@ -38,6 +42,10 @@ tasks:
     script: |
       from endoscopy.kestra_tasks import run_kestra_filter
       run_kestra_filter("pending_response.json")
+
+  - id: log_filter_pending_records
+    type: io.kestra.plugin.core.log.Log
+    message: "Filtered {{ outputs.filter_pending_records.vars.count | default(0) }} endoscopy image record(s)"
 
   - id: process_each_record
     type: io.kestra.plugin.core.flow.Loop
@@ -55,11 +63,19 @@ tasks:
             "updated_by": "kestra-endoscopy"
           }
 
+      - id: log_update_status_to_processing
+        type: io.kestra.plugin.core.log.Log
+        message: "Updated staging record {{ fromJson(item.value).staging_record_id }} to processing (status={{ outputs.update_status_to_processing.code }})"
+
       - id: get_staging_record_details
         type: io.kestra.plugin.core.http.Request
         uri: "{{ kv('FHIR_STAGING_BASE_URL') }}/api/v1/staging-records/{{ fromJson(item.value).staging_record_id }}"
         method: GET
         contentType: application/json
+
+      - id: log_get_staging_record_details
+        type: io.kestra.plugin.core.log.Log
+        message: "Fetched staging record details for {{ fromJson(item.value).staging_record_id }} (status={{ outputs.get_staging_record_details.code }})"
 
       - id: get_filenest_download_url
         type: io.kestra.plugin.core.http.Request
@@ -69,9 +85,17 @@ tasks:
           Authorization: "Bearer {{ kv('FILENEST_API_KEY') }}"
           Accept: "application/json"
 
+      - id: log_get_filenest_download_url
+        type: io.kestra.plugin.core.log.Log
+        message: "Retrieved FileNest download URL (status={{ outputs.get_filenest_download_url.code }})"
+
       - id: download_filenest_file
         type: io.kestra.plugin.core.http.Download
         uri: "{{ fromJson(outputs.get_filenest_download_url.body).url }}"
+
+      - id: log_download_filenest_file
+        type: io.kestra.plugin.core.log.Log
+        message: "Downloaded file {{ fromJson(item.value).filename | default('image') }} to {{ outputs.download_filenest_file.uri }}"
 
       - id: endo_detect
         type: io.kestra.plugin.scripts.python.Script
@@ -81,8 +105,8 @@ tasks:
         env:
           MODAL_TOKEN_ID: "{{ kv('MODAL_TOKEN_ID') }}"
           MODAL_TOKEN_SECRET: "{{ kv('MODAL_TOKEN_SECRET') }}"
-          GEMINI_API_KEY: "{{ kv('GEMINI_API_KEY') }}"
-          VISION_MODEL_NAME: "gemini/gemini-2.5-flash"
+          OPENAI_API_KEY: "{{ kv('OPENAI_API_KEY') }}"
+          VISION_MODEL_NAME: "openai/gpt-4o-mini"
         beforeCommands:
           - . /app/.venv/bin/activate
           - export PYTHONPATH=/app/src:/app
@@ -92,6 +116,10 @@ tasks:
           from endoscopy.kestra_tasks import run_kestra_detect
           run_kestra_detect("input_image", gpu="{{ inputs.gpu }}")
 
+      - id: log_endo_detect
+        type: io.kestra.plugin.core.log.Log
+        message: "endo_detect completed: {{ outputs.endo_detect.vars.detection_json }}"
+
       - id: endo_classify
         type: io.kestra.plugin.scripts.python.Script
         pythonVersion: "3.11"
@@ -100,8 +128,8 @@ tasks:
         env:
           MODAL_TOKEN_ID: "{{ kv('MODAL_TOKEN_ID') }}"
           MODAL_TOKEN_SECRET: "{{ kv('MODAL_TOKEN_SECRET') }}"
-          GEMINI_API_KEY: "{{ kv('GEMINI_API_KEY') }}"
-          VISION_MODEL_NAME: "gemini/gemini-2.5-flash"
+          OPENAI_API_KEY: "{{ kv('OPENAI_API_KEY') }}"
+          VISION_MODEL_NAME: "openai/gpt-4o-mini"
         beforeCommands:
           - . /app/.venv/bin/activate
           - export PYTHONPATH=/app/src:/app
@@ -112,6 +140,10 @@ tasks:
           from endoscopy.kestra_tasks import run_kestra_classify
           run_kestra_classify("input_image", "detection.json", gpu="{{ inputs.gpu }}")
 
+      - id: log_endo_classify
+        type: io.kestra.plugin.core.log.Log
+        message: "endo_classify completed: {{ outputs.endo_classify.vars.classification_json }}"
+
       - id: endo_segment
         type: io.kestra.plugin.scripts.python.Script
         pythonVersion: "3.11"
@@ -120,8 +152,8 @@ tasks:
         env:
           MODAL_TOKEN_ID: "{{ kv('MODAL_TOKEN_ID') }}"
           MODAL_TOKEN_SECRET: "{{ kv('MODAL_TOKEN_SECRET') }}"
-          GEMINI_API_KEY: "{{ kv('GEMINI_API_KEY') }}"
-          VISION_MODEL_NAME: "gemini/gemini-2.5-flash"
+          OPENAI_API_KEY: "{{ kv('OPENAI_API_KEY') }}"
+          VISION_MODEL_NAME: "openai/gpt-4o-mini"
         beforeCommands:
           - . /app/.venv/bin/activate
           - export PYTHONPATH=/app/src:/app
@@ -133,6 +165,10 @@ tasks:
           from endoscopy.kestra_tasks import run_kestra_segment
           run_kestra_segment("input_image", "detection.json", "classification.json", gpu="{{ inputs.gpu }}")
 
+      - id: log_endo_segment
+        type: io.kestra.plugin.core.log.Log
+        message: "endo_segment completed: {{ outputs.endo_segment.vars.segmentation_json }}"
+
       - id: endo_vqa
         type: io.kestra.plugin.scripts.python.Script
         pythonVersion: "3.11"
@@ -141,8 +177,8 @@ tasks:
         env:
           MODAL_TOKEN_ID: "{{ kv('MODAL_TOKEN_ID') }}"
           MODAL_TOKEN_SECRET: "{{ kv('MODAL_TOKEN_SECRET') }}"
-          GEMINI_API_KEY: "{{ kv('GEMINI_API_KEY') }}"
-          VISION_MODEL_NAME: "gemini/gemini-2.5-flash"
+          OPENAI_API_KEY: "{{ kv('OPENAI_API_KEY') }}"
+          VISION_MODEL_NAME: "openai/gpt-4o-mini"
         beforeCommands:
           - . /app/.venv/bin/activate
           - export PYTHONPATH=/app/src:/app
@@ -161,6 +197,10 @@ tasks:
               question={{ inputs.vqa_question | toJson }},
               gpu="{{ inputs.gpu }}",
           )
+
+      - id: log_endo_vqa
+        type: io.kestra.plugin.core.log.Log
+        message: "endo_vqa completed: {{ outputs.endo_vqa.vars.vqa_json }}"
 
       - id: endo_enhance_if_enabled
         type: io.kestra.plugin.core.flow.If
@@ -183,6 +223,10 @@ tasks:
               from endoscopy.kestra_tasks import run_kestra_enhance
               run_kestra_enhance("input_image", gpu="{{ inputs.gpu }}")
 
+          - id: log_endo_enhance
+            type: io.kestra.plugin.core.log.Log
+            message: "endo_enhance completed: {{ outputs.endo_enhance.vars.enhance_json }}"
+
       - id: endo_report
         type: io.kestra.plugin.scripts.python.Script
         pythonVersion: "3.11"
@@ -191,8 +235,8 @@ tasks:
         env:
           MODAL_TOKEN_ID: "{{ kv('MODAL_TOKEN_ID') }}"
           MODAL_TOKEN_SECRET: "{{ kv('MODAL_TOKEN_SECRET') }}"
-          GEMINI_API_KEY: "{{ kv('GEMINI_API_KEY') }}"
-          VISION_MODEL_NAME: "gemini/gemini-2.5-flash"
+          OPENAI_API_KEY: "{{ kv('OPENAI_API_KEY') }}"
+          VISION_MODEL_NAME: "openai/gpt-4o-mini"
         beforeCommands:
           - . /app/.venv/bin/activate
           - export PYTHONPATH=/app/src:/app
@@ -213,6 +257,10 @@ tasks:
               vqa_path="vqa.json",
               gpu="{{ inputs.gpu }}",
           )
+
+      - id: log_endo_report
+        type: io.kestra.plugin.core.log.Log
+        message: "endo_report completed: priority={{ outputs.endo_report.vars.priority }}, requires_specialist_review={{ outputs.endo_report.vars.requires_specialist_review }}"
 
       - id: update_status_to_completed
         type: io.kestra.plugin.core.http.Request

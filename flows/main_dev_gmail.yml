@@ -3,7 +3,7 @@ namespace: dev
 description: Extracts unread Gmail messages, applies text segmentation, generates txtai embeddings, and bulk indexes into Elasticsearch.
 
 concurrency:
-  behavior: CANCEL_RUNNING
+  behavior: CANCEL
   limit: 1
 
 variables:
@@ -26,12 +26,15 @@ tasks:
   # -----------------------------------------------------------------
   - id: init_elasticsearch_index
     type: io.kestra.plugin.elasticsearch.Request
-    endpoint: "{{ secret('ELASTICSEARCH_ENDPOINT') }}"
-    username: "{{ secret('ELASTICSEARCH_USERNAME') }}"
-    password: "{{ secret('ELASTICSEARCH_PASSWORD') }}"
+    connection:
+      hosts:
+        - "{{ secret('ELASTICSEARCH_ENDPOINT') }}"
+      basicAuth:
+        username: "{{ secret('ELASTICSEARCH_USERNAME') }}"
+        password: "{{ secret('ELASTICSEARCH_PASSWORD') }}"
+    endpoint: "{{ vars.es_index }}"
     method: PUT
-    contentType: application/json
-    requestBody: |
+    body: |
       {
         "settings": {
           "number_of_shards": 1,
@@ -63,8 +66,6 @@ tasks:
           }
         }
       }
-    responseCheck: |
-      response.statusCode == 200 || response.statusCode == 400
 
   # -----------------------------------------------------------------
   # Step 2: Extract from Gmail -> Segment -> Embed with txtai
@@ -84,7 +85,7 @@ tasks:
     outputFiles:
       - bulk_gmail.ndjson
     script: |
-      from components.gmail_pipeline import run_kestra_gmail_pipeline
+      from components.pipelines.gmail import run_kestra_gmail_pipeline
       run_kestra_gmail_pipeline(
           query="{{ vars.query }}",
           batch_size={{ vars.batch_size }},
@@ -99,7 +100,10 @@ tasks:
   # -----------------------------------------------------------------
   - id: load_to_elasticsearch
     type: io.kestra.plugin.elasticsearch.Bulk
-    endpoint: "{{ secret('ELASTICSEARCH_ENDPOINT') }}"
-    username: "{{ secret('ELASTICSEARCH_USERNAME') }}"
-    password: "{{ secret('ELASTICSEARCH_PASSWORD') }}"
+    connection:
+      hosts:
+        - "{{ secret('ELASTICSEARCH_ENDPOINT') }}"
+      basicAuth:
+        username: "{{ secret('ELASTICSEARCH_USERNAME') }}"
+        password: "{{ secret('ELASTICSEARCH_PASSWORD') }}"
     from: "{{ outputs.extract_segment_and_embed.outputFiles['bulk_gmail.ndjson'] }}"

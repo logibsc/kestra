@@ -348,7 +348,7 @@ tasks:
         type: io.kestra.plugin.core.log.Log
         message: "Reverted staging record {{ fromJson(item.value).staging_record_id }} back to pending after failure (status={{ outputs.revert_status_to_pending.code }})"
 
-triggers:
-  - id: hourly_schedule
-    type: io.kestra.plugin.core.trigger.Schedule
-    cron: "0 * * * *"
+# triggers:
+#   - id: hourly_schedule
+#     type: io.kestra.plugin.core.trigger.Schedule
+#     cron: "0 * * * *"

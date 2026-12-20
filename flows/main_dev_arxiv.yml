@@ -3,7 +3,7 @@ namespace: dev
 description: Orchestrates arXiv extraction, Docling parsing, chunking, txtai embeddings, and Elasticsearch loading.
 
 concurrency:
-  behavior: CANCEL_RUNNING
+  behavior: CANCEL
   limit: 1
 
 triggers:
@@ -29,12 +29,15 @@ tasks:
   # -------------------------------------------------------------
   - id: init_elasticsearch_index
     type: io.kestra.plugin.elasticsearch.Request
-    endpoint: "{{ secret('ELASTICSEARCH_ENDPOINT') }}"
-    username: "{{ secret('ELASTICSEARCH_USERNAME') }}"
-    password: "{{ secret('ELASTICSEARCH_PASSWORD') }}"
+    connection:
+      hosts:
+        - "{{ secret('ELASTICSEARCH_ENDPOINT') }}"
+      basicAuth:
+        username: "{{ secret('ELASTICSEARCH_USERNAME') }}"
+        password: "{{ secret('ELASTICSEARCH_PASSWORD') }}"
+    endpoint: "{{ vars.es_index }}"
     method: PUT
-    contentType: application/json
-    requestBody: |
+    body: |
       {
         "settings": {
           "number_of_shards": 1,
@@ -58,8 +61,6 @@ tasks:
           }
         }
       }
-    responseCheck: |
-      response.statusCode == 200 || response.statusCode == 400
 
   # -------------------------------------------------------------
   # Step 2: Query arXiv API and extract metadata
@@ -75,7 +76,7 @@ tasks:
     outputFiles:
       - papers.json
     script: |
-      from components.arxiv_extractor import run_kestra_extract_arxiv
+      from components.extractors.arxiv import run_kestra_extract_arxiv
       run_kestra_extract_arxiv(
           base_url="{{ vars.arxiv_base_url }}",
           search_category="{{ vars.search_category }}",
@@ -98,7 +99,7 @@ tasks:
     outputFiles:
       - bulk_es.ndjson
     script: |
-      from components.arxiv_transformer import run_kestra_transform_and_embed
+      from components.transformers.arxiv import run_kestra_transform_and_embed
       run_kestra_transform_and_embed(
           embedding_model="{{ vars.embedding_model }}",
           es_index="{{ vars.es_index }}",
@@ -112,7 +113,10 @@ tasks:
   # -------------------------------------------------------------
   - id: load_to_elasticsearch
     type: io.kestra.plugin.elasticsearch.Bulk
-    endpoint: "{{ secret('ELASTICSEARCH_ENDPOINT') }}"
-    username: "{{ secret('ELASTICSEARCH_USERNAME') }}"
-    password: "{{ secret('ELASTICSEARCH_PASSWORD') }}"
+    connection:
+      hosts:
+        - "{{ secret('ELASTICSEARCH_ENDPOINT') }}"
+      basicAuth:
+        username: "{{ secret('ELASTICSEARCH_USERNAME') }}"
+        password: "{{ secret('ELASTICSEARCH_PASSWORD') }}"
     from: "{{ outputs.transform_and_embed.outputFiles['bulk_es.ndjson'] }}"

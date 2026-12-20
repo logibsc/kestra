@@ -1,0 +1,243 @@
+id: endoscopy
+namespace: stage
+description: "Stage pipeline: polls fhir-staging for pending endoscopy images, runs Modal sandbox triage stages, and updates fhir-staging."
+
+inputs:
+  - id: gpu
+    type: STRING
+    defaults: "none"
+    description: "Modal GPU type (e.g. T4) or 'none' for CPU."
+  - id: enhance
+    type: BOOL
+    defaults: false
+    description: "Run optional EndoEnhanceTool stage."
+  - id: vqa_question
+    type: STRING
+    defaults: "Describe any visible lesion, its colour and surface appearance."
+    description: "Question posed to the EndoVQATool stage."
+
+tasks:
+  - id: fetch_pending_records
+    type: io.kestra.plugin.core.http.Request
+    uri: "{{ kv('FHIR_STAGING_BASE_URL') }}/api/v1/staging-records/?status=pending"
+    method: GET
+    contentType: application/json
+    options:
+      allowFailed: true
+
+  - id: filter_pending_records
+    type: io.kestra.plugin.scripts.python.Script
+    pythonVersion: "3.11"
+    taskRunner:
+      type: io.kestra.plugin.core.runner.Process
+    beforeCommands:
+      - . /app/.venv/bin/activate
+      - export PYTHONPATH=/app/src:/app
+    inputFiles:
+      pending_response.json: "{{ outputs.fetch_pending_records.body }}"
+    script: |
+      from endoscopy.kestra_tasks import run_kestra_filter
+      run_kestra_filter("pending_response.json")
+
+  - id: process_each_record
+    type: io.kestra.plugin.core.flow.Loop
+    values: "{{ outputs.filter_pending_records.vars.records }}"
+    concurrencyLimit: 1
+    tasks:
+      - id: update_status_to_processing
+        type: io.kestra.plugin.core.http.Request
+        uri: "{{ kv('FHIR_STAGING_BASE_URL') }}/api/v1/staging-records/{{ fromJson(item.value).staging_record_id }}"
+        method: PATCH
+        contentType: application/json
+        body: |
+          {
+            "status": "processing",
+            "updated_by": "kestra-endoscopy"
+          }
+
+      - id: get_staging_record_details
+        type: io.kestra.plugin.core.http.Request
+        uri: "{{ kv('FHIR_STAGING_BASE_URL') }}/api/v1/staging-records/{{ fromJson(item.value).staging_record_id }}"
+        method: GET
+        contentType: application/json
+
+      - id: get_filenest_download_url
+        type: io.kestra.plugin.core.http.Request
+        uri: "{{ kv('FILENEST_API_URL') | regexReplace('/+$', '') }}/v1/projects/{{ kv('FILENEST_PROJECT_ID') }}/files/{{ fromJson(outputs.get_staging_record_details.body).file_id | default(fromJson(item.value).file_id) }}/download?ttl=3600"
+        method: GET
+        headers:
+          Authorization: "Bearer {{ kv('FILENEST_API_KEY') }}"
+          Accept: "application/json"
+
+      - id: download_filenest_file
+        type: io.kestra.plugin.core.http.Download
+        uri: "{{ fromJson(outputs.get_filenest_download_url.body).url }}"
+
+      - id: endo_detect
+        type: io.kestra.plugin.scripts.python.Script
+        pythonVersion: "3.11"
+        taskRunner:
+          type: io.kestra.plugin.core.runner.Process
+        env:
+          MODAL_TOKEN_ID: "{{ kv('MODAL_TOKEN_ID') }}"
+          MODAL_TOKEN_SECRET: "{{ kv('MODAL_TOKEN_SECRET') }}"
+          GEMINI_API_KEY: "{{ kv('GEMINI_API_KEY') }}"
+          VISION_MODEL_NAME: "gemini/gemini-2.5-flash"
+        beforeCommands:
+          - . /app/.venv/bin/activate
+          - export PYTHONPATH=/app/src:/app
+        inputFiles:
+          input_image: "{{ outputs.download_filenest_file.uri }}"
+        script: |
+          from endoscopy.kestra_tasks import run_kestra_detect
+          run_kestra_detect("input_image", gpu="{{ inputs.gpu }}")
+
+      - id: endo_classify
+        type: io.kestra.plugin.scripts.python.Script
+        pythonVersion: "3.11"
+        taskRunner:
+          type: io.kestra.plugin.core.runner.Process
+        env:
+          MODAL_TOKEN_ID: "{{ kv('MODAL_TOKEN_ID') }}"
+          MODAL_TOKEN_SECRET: "{{ kv('MODAL_TOKEN_SECRET') }}"
+          GEMINI_API_KEY: "{{ kv('GEMINI_API_KEY') }}"
+          VISION_MODEL_NAME: "gemini/gemini-2.5-flash"
+        beforeCommands:
+          - . /app/.venv/bin/activate
+          - export PYTHONPATH=/app/src:/app
+        inputFiles:
+          input_image: "{{ outputs.download_filenest_file.uri }}"
+          detection.json: "{{ outputs.endo_detect.vars.detection_json }}"
+        script: |
+          from endoscopy.kestra_tasks import run_kestra_classify
+          run_kestra_classify("input_image", "detection.json", gpu="{{ inputs.gpu }}")
+
+      - id: endo_segment
+        type: io.kestra.plugin.scripts.python.Script
+        pythonVersion: "3.11"
+        taskRunner:
+          type: io.kestra.plugin.core.runner.Process
+        env:
+          MODAL_TOKEN_ID: "{{ kv('MODAL_TOKEN_ID') }}"
+          MODAL_TOKEN_SECRET: "{{ kv('MODAL_TOKEN_SECRET') }}"
+          GEMINI_API_KEY: "{{ kv('GEMINI_API_KEY') }}"
+          VISION_MODEL_NAME: "gemini/gemini-2.5-flash"
+        beforeCommands:
+          - . /app/.venv/bin/activate
+          - export PYTHONPATH=/app/src:/app
+        inputFiles:
+          input_image: "{{ outputs.download_filenest_file.uri }}"
+          detection.json: "{{ outputs.endo_detect.vars.detection_json }}"
+          classification.json: "{{ outputs.endo_classify.vars.classification_json }}"
+        script: |
+          from endoscopy.kestra_tasks import run_kestra_segment
+          run_kestra_segment("input_image", "detection.json", "classification.json", gpu="{{ inputs.gpu }}")
+
+      - id: endo_vqa
+        type: io.kestra.plugin.scripts.python.Script
+        pythonVersion: "3.11"
+        taskRunner:
+          type: io.kestra.plugin.core.runner.Process
+        env:
+          MODAL_TOKEN_ID: "{{ kv('MODAL_TOKEN_ID') }}"
+          MODAL_TOKEN_SECRET: "{{ kv('MODAL_TOKEN_SECRET') }}"
+          GEMINI_API_KEY: "{{ kv('GEMINI_API_KEY') }}"
+          VISION_MODEL_NAME: "gemini/gemini-2.5-flash"
+        beforeCommands:
+          - . /app/.venv/bin/activate
+          - export PYTHONPATH=/app/src:/app
+        inputFiles:
+          input_image: "{{ outputs.download_filenest_file.uri }}"
+          detection.json: "{{ outputs.endo_detect.vars.detection_json }}"
+          classification.json: "{{ outputs.endo_classify.vars.classification_json }}"
+          segmentation.json: "{{ outputs.endo_segment.vars.segmentation_json }}"
+        script: |
+          from endoscopy.kestra_tasks import run_kestra_vqa
+          run_kestra_vqa(
+              "input_image",
+              "detection.json",
+              "classification.json",
+              "segmentation.json",
+              question={{ inputs.vqa_question | toJson }},
+              gpu="{{ inputs.gpu }}",
+          )
+
+      - id: endo_enhance_if_enabled
+        type: io.kestra.plugin.core.flow.If
+        condition: "{{ inputs.enhance }}"
+        then:
+          - id: endo_enhance
+            type: io.kestra.plugin.scripts.python.Script
+            pythonVersion: "3.11"
+            taskRunner:
+              type: io.kestra.plugin.core.runner.Process
+            env:
+              MODAL_TOKEN_ID: "{{ kv('MODAL_TOKEN_ID') }}"
+              MODAL_TOKEN_SECRET: "{{ kv('MODAL_TOKEN_SECRET') }}"
+            beforeCommands:
+              - . /app/.venv/bin/activate
+              - export PYTHONPATH=/app/src:/app
+            inputFiles:
+              input_image: "{{ outputs.download_filenest_file.uri }}"
+            script: |
+              from endoscopy.kestra_tasks import run_kestra_enhance
+              run_kestra_enhance("input_image", gpu="{{ inputs.gpu }}")
+
+      - id: endo_report
+        type: io.kestra.plugin.scripts.python.Script
+        pythonVersion: "3.11"
+        taskRunner:
+          type: io.kestra.plugin.core.runner.Process
+        env:
+          MODAL_TOKEN_ID: "{{ kv('MODAL_TOKEN_ID') }}"
+          MODAL_TOKEN_SECRET: "{{ kv('MODAL_TOKEN_SECRET') }}"
+          GEMINI_API_KEY: "{{ kv('GEMINI_API_KEY') }}"
+          VISION_MODEL_NAME: "gemini/gemini-2.5-flash"
+        beforeCommands:
+          - . /app/.venv/bin/activate
+          - export PYTHONPATH=/app/src:/app
+        inputFiles:
+          input_image: "{{ outputs.download_filenest_file.uri }}"
+          detection.json: "{{ outputs.endo_detect.vars.detection_json }}"
+          classification.json: "{{ outputs.endo_classify.vars.classification_json }}"
+          segmentation.json: "{{ outputs.endo_segment.vars.segmentation_json }}"
+          vqa.json: "{{ outputs.endo_vqa.vars.vqa_json }}"
+        script: |
+          from endoscopy.kestra_tasks import run_kestra_report
+          run_kestra_report(
+              case_id="{{ fromJson(item.value).staging_record_id }}",
+              image_path="input_image",
+              detection_path="detection.json",
+              classification_path="classification.json",
+              segmentation_path="segmentation.json",
+              vqa_path="vqa.json",
+              gpu="{{ inputs.gpu }}",
+          )
+
+      - id: update_status_to_completed
+        type: io.kestra.plugin.core.http.Request
+        uri: "{{ kv('FHIR_STAGING_BASE_URL') }}/api/v1/staging-records/{{ fromJson(item.value).staging_record_id }}"
+        method: PATCH
+        contentType: application/json
+        body: |
+          {
+            "status": "completed",
+            "updated_by": "kestra-endoscopy"
+          }
+    errors:
+      - id: revert_status_to_pending
+        type: io.kestra.plugin.core.http.Request
+        uri: "{{ kv('FHIR_STAGING_BASE_URL') }}/api/v1/staging-records/{{ fromJson(item.value).staging_record_id }}"
+        method: PATCH
+        contentType: application/json
+        options:
+          allowFailed: true
+        body: |
+          {
+            "status": "pending",
+            "updated_by": "kestra-endoscopy"
+          }
+
+      - id: log_revert_status_to_pending
+        type: io.kestra.plugin.core.log.Log
+        message: "Reverted staging record {{ fromJson(item.value).staging_record_id }} back to pending after failure (status={{ outputs.revert_status_to_pending.code }})"

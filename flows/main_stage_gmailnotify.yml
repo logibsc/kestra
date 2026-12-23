@@ -1,9 +1,16 @@
 id: gmailnotify
 namespace: stage
-description: "Send email notifications from a FHIR R4 Communication resource via Gmail."
+description: "Send FHIR R4 appointment notifications to Gmail and WhatsApp concurrently."
 
 variables:
-  communication:
+  # Recipient contact targets
+  recipient_email: "logi@openhealthagents.org"
+  recipient_phone: "8220850596"
+
+  # -------------------------------------------------------------
+  # Sample 1: Email FHIR Communication Resource
+  # -------------------------------------------------------------
+  email_communication:
     resourceType: Communication
     id: appointment-email-patient-001
     identifier:
@@ -29,23 +36,118 @@ variables:
     recipient:
       - reference: "Patient/patient-001"
         display: "Arun Kumar"
-        extension:
-          - url: "http://hl7.org/fhir/StructureDefinition/patient-email"
-            valueString: "logi@openhealthagents.org"
     sender:
       reference: "Organization/hospital-001"
       display: "ABC Multispeciality Hospital"
     payload:
-      - contentString: "Dear Arun Kumar,\n\nYour appointment has been confirmed.\n\nDoctor: Dr. Priya Sharma\nDate: 25 December 2026\nTime: 10:30 AM\nLocation: ABC Multispeciality Hospital\n\nPlease arrive 15 minutes before your scheduled appointment.\n\nRegards,\nABC Multispeciality Hospital"
+      - contentString: |
+          Subject: Appointment Confirmation
+
+          Dear Arun Kumar,
+
+          Your appointment has been confirmed.
+
+          Doctor: Dr. Priya Sharma
+          Date: 25 December 2026
+          Time: 10:30 AM
+          Location: ABC Multispeciality Hospital
+
+          Please arrive 15 minutes before your scheduled appointment.
+
+          Regards,
+          ABC Multispeciality Hospital
+
+  # -------------------------------------------------------------
+  # Sample 2: WhatsApp FHIR Communication Resource
+  # -------------------------------------------------------------
+  whatsapp_communication:
+    resourceType: Communication
+    id: appointment-whatsapp-patient-001
+    identifier:
+      - system: "https://hospital.example.com/communication-id"
+        value: "MSG-1001"
+    status: preparation
+    category:
+      - text: "Appointment Notification"
+    priority: routine
+    medium:
+      - coding:
+          - system: "http://terminology.hl7.org/CodeSystem/v3-ParticipationMode"
+            code: "WHATSAPP"
+            display: "WhatsApp"
+        text: "WhatsApp"
+    subject:
+      reference: "Patient/patient-001"
+      display: "Arun Kumar"
+    topic:
+      text: "Appointment Confirmation"
+    about:
+      - reference: "Appointment/appointment-001"
+    recipient:
+      - reference: "Patient/patient-001"
+        display: "Arun Kumar"
+    sender:
+      reference: "Organization/hospital-001"
+      display: "ABC Multispeciality Hospital"
+    payload:
+      - contentString: |
+          Hello Arun Kumar! Your appointment has been successfully booked.
+
+          Doctor: Dr. Priya Sharma
+          Date: 25 December 2026
+          Time: 10:30 AM
+          Location: ABC Multispeciality Hospital
+
+          Thank you for choosing us!
+
+  # -------------------------------------------------------------
+  # Phone normalization (single-line with trim to avoid any newlines)
+  # -------------------------------------------------------------
+  raw_phone: "{{ vars.whatsapp_communication.recipient[0].telecom[0].value ?? vars.whatsapp_communication.recipient[0].extension[0].valueString ?? vars.recipient_phone }}"
+  digits_only_phone: "{{ vars.raw_phone | regexReplace('[^0-9]', '') | trim }}"
+  normalized_phone: "{{ (vars.digits_only_phone | length == 10 ? '91' ~ vars.digits_only_phone : vars.digits_only_phone) | trim }}"
 
 tasks:
-  - id: send_email
-    type: io.kestra.plugin.googleworkspace.mail.Send
-    runIf: "{{ vars.communication.medium is not empty and (vars.communication.medium[0].text == 'Email' or vars.communication.medium[0].coding[0].code == 'EMAILWRIT') }}"
-    clientId: "{{ secret('GMAIL_CLIENT_ID') }}"
-    clientSecret: "{{ secret('GMAIL_CLIENT_SECRET') }}"
-    refreshToken: "{{ secret('GMAIL_REFRESH_TOKEN') }}"
-    to:
-      - "{{ vars.communication.recipient[0].extension[0].valueString }}"
-    subject: "{{ vars.communication.topic.text ?? 'Notification' }}"
-    textBody: "{{ vars.communication.payload[0].contentString }}"
+  - id: check_phone
+    type: io.kestra.plugin.core.log.Log
+    message: "Sending WhatsApp message to: {{ vars.normalized_phone }}"
+  - id: parallel_dispatch
+    type: io.kestra.plugin.core.flow.Parallel
+    tasks:
+      # -------------------------------------------------------------
+      # Branch 1: Gmail
+      # -------------------------------------------------------------
+      - id: send_gmail
+        type: io.kestra.plugin.googleworkspace.mail.Send
+        clientId: "{{ secret('GMAIL_CLIENT_ID') }}"
+        clientSecret: "{{ secret('GMAIL_CLIENT_SECRET') }}"
+        refreshToken: "{{ secret('GMAIL_REFRESH_TOKEN') }}"
+        to:
+          - "{{ vars.email_communication.recipient[0].extension[0].valueString ?? vars.recipient_email }}"
+        subject: "{{ vars.email_communication.topic.text ?? 'Appointment Notification' }}"
+        textBody: "{{ vars.email_communication.payload[0].contentString }}"
+
+      # -------------------------------------------------------------
+      # Branch 2: WhatsApp Cloud API
+      # -------------------------------------------------------------
+      - id: send_whatsapp
+        type: io.kestra.plugin.core.http.Request
+        uri: "https://graph.facebook.com/v25.0/1383866328140615/messages"
+        method: POST
+        contentType: application/json
+        headers:
+          Authorization: "Bearer {{ secret('WHATSAPP_TOKEN') }}"
+        body: >-
+          {% set phone = (vars.whatsapp_communication.recipient[0].telecom[0].value ?? vars.whatsapp_communication.recipient[0].extension[0].valueString ?? vars.recipient_phone) | regexReplace('[^0-9]', '') | trim %}
+          {% set normalized = (phone | length == 10 ? '91' ~ phone : phone) %}
+          {{ {
+            "messaging_product": "whatsapp",
+            "to": normalized,
+            "type": "template",
+            "template": {
+              "name": "hello_world",
+              "language": {
+                "code": "en_US"
+              }
+            }
+          } | toJson }}

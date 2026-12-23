@@ -270,8 +270,13 @@ tasks:
         body: |
           {
             "status": "completed",
-            "updated_by": "kestra-endoscopy"
+            "updated_by": "kestra-endoscopy",
+            "summary": {{ (outputs.endo_report.vars.report_markdown ?? "") | toJson }}
           }
+
+      - id: log_update_status_to_completed
+        type: io.kestra.plugin.core.log.Log
+        message: "Updated staging record {{ fromJson(item.value).staging_record_id }} to completed (status={{ outputs.update_status_to_completed.code }})"
     errors:
       - id: revert_status_to_pending
         type: io.kestra.plugin.core.http.Request

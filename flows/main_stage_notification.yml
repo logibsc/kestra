@@ -1,0 +1,176 @@
+id: notification
+namespace: stage
+description: "Fetch FHIR R4 appointment notifications from GraphQL and trigger Gmail or WhatsApp when status is preparation."
+
+variables:
+  # Fallbacks if missing in payload
+  default_email: "logi@openhealthagents.org"
+  default_phone: "8220850596"
+
+tasks:
+  # -------------------------------------------------------------
+  # 1. Fetch Waiting Communications from GraphQL Endpoint
+  # -------------------------------------------------------------
+  - id: fetch_communications
+    type: io.kestra.plugin.graphql.Request
+    uri: "https://hms-api.drgodly.com/gql/fhir"
+    headers:
+      Authorization: "Bearer {{ kv('GRAPHQL_API_TOKEN') }}"
+    query: "query WaitingNotices { searchFhirCommunications(status: \"preparation\", count: 50, offset: 0, sort: \"_lastUpdated\", total: NONE, include: [\"Communication:recipient\"]) { communications { id status identifier { system value } medium { text coding { system code } } topic { text } payload { contentString } subject { reference } recipient { reference } about { reference } } included nextOffset } }"
+
+  # -------------------------------------------------------------
+  # 2. Process Each Waiting Communication
+  # -------------------------------------------------------------
+  - id: process_communications
+    type: io.kestra.plugin.core.flow.Loop
+    concurrencyLimit: 1
+    values: "{{ outputs.fetch_communications.body.searchFhirCommunications.communications ?? [] }}"
+    errors:
+      - id: reset_to_preparation
+        type: io.kestra.plugin.graphql.Request
+        uri: "https://hms-api.drgodly.com/gql/fhir"
+        headers:
+          Authorization: "Bearer {{ kv('GRAPHQL_API_TOKEN') }}"
+        query: |
+          mutation UpdateNotice($id: String!, $input: FhirCommunicationPatchInput!) {
+            updateFhirCommunication(id: $id, input: $input) {
+              id
+              status
+            }
+          }
+        variables:
+          id: "{{ fromJson(item.value).id }}"
+          input:
+            status: "preparation"
+    tasks:
+      # Mark as in-progress before sending
+      - id: mark_in_progress
+        type: io.kestra.plugin.graphql.Request
+        uri: "https://hms-api.drgodly.com/gql/fhir"
+        headers:
+          Authorization: "Bearer {{ kv('GRAPHQL_API_TOKEN') }}"
+        query: |
+          mutation UpdateNotice($id: String!, $input: FhirCommunicationPatchInput!) {
+            updateFhirCommunication(id: $id, input: $input) {
+              id
+              status
+            }
+          }
+        variables:
+          id: "{{ fromJson(item.value).id }}"
+          input:
+            status: "in-progress"
+
+      # ---------------------------------------------------------
+      # Branch 1: Email (Gmail)
+      # ---------------------------------------------------------
+      - id: check_and_send_email
+        type: io.kestra.plugin.core.flow.If
+        condition: "{{ fromJson(item.value).medium[0].coding[0].code == 'EMAILWRIT' }}"
+        then:
+          - id: send_gmail
+            type: io.kestra.plugin.googleworkspace.mail.Send
+            clientId: "{{ secret('GMAIL_CLIENT_ID') }}"
+            clientSecret: "{{ secret('GMAIL_CLIENT_SECRET') }}"
+            refreshToken: "{{ secret('GMAIL_REFRESH_TOKEN') }}"
+            to:
+              - >-
+                {% set msg = fromJson(item.value) %}
+                {% set pid = msg.recipient[0].reference | split('/') | last %}
+                {% set targetEmail = vars.default_email %}
+                {% for p in outputs.fetch_communications.body.searchFhirCommunications.included ?? [] %}
+                  {% if p.resourceType == 'Patient' and p.id == pid %}
+                    {% for t in p.telecom ?? [] %}
+                      {% set sys = t contains 'system' ? t.system : '' %}
+                      {% set use = t contains 'use' ? t.use : '' %}
+                      {% set val = t contains 'value' ? t.value : '' %}
+                      {% if sys == 'email' and use != 'old' and val %}
+                        {% set targetEmail = val | trim %}
+                      {% endif %}
+                    {% endfor %}
+                  {% endif %}
+                {% endfor %}
+                {{ targetEmail }}
+            subject: "{{ fromJson(item.value).topic.text ?? 'Appointment Notification' }}"
+            htmlBody: "{{ fromJson(item.value).payload[0].contentString ?? '' }}"
+            textBody: "{{ fromJson(item.value).payload[1].contentString ?? fromJson(item.value).payload[0].contentString ?? '' }}"
+
+          - id: mark_email_completed
+            type: io.kestra.plugin.graphql.Request
+            uri: "https://hms-api.drgodly.com/gql/fhir"
+            headers:
+              Authorization: "Bearer {{ kv('GRAPHQL_API_TOKEN') }}"
+            query: |
+              mutation UpdateNotice($id: String!, $input: FhirCommunicationPatchInput!) {
+                updateFhirCommunication(id: $id, input: $input) {
+                  id
+                  status
+                }
+              }
+            variables:
+              id: "{{ fromJson(item.value).id }}"
+              input:
+                status: "completed"
+                sent: "{{ now() }}"
+
+      # ---------------------------------------------------------
+      # Branch 2: WhatsApp Cloud API
+      # ---------------------------------------------------------
+      - id: check_and_send_whatsapp
+        type: io.kestra.plugin.core.flow.If
+        condition: "{{ fromJson(item.value).medium[0].text == 'WhatsApp' }}"
+        then:
+          - id: send_whatsapp
+            type: io.kestra.plugin.core.http.Request
+            uri: "https://graph.facebook.com/v25.0/1383866328140615/messages"
+            method: POST
+            contentType: application/json
+            headers:
+              Authorization: "Bearer {{ secret('WHATSAPP_TOKEN') }}"
+            body: >-
+              {% set msg = fromJson(item.value) %}
+              {% set pid = msg.recipient[0].reference | split('/') | last %}
+              {% set targetPhone = vars.default_phone %}
+              {% for p in outputs.fetch_communications.body.searchFhirCommunications.included ?? [] %}
+                {% if p.resourceType == 'Patient' and p.id == pid %}
+                  {% for t in p.telecom ?? [] %}
+                    {% set sys = t contains 'system' ? t.system : '' %}
+                    {% set use = t contains 'use' ? t.use : '' %}
+                    {% set val = t contains 'value' ? t.value : '' %}
+                    {% if sys == 'phone' and use != 'old' and val %}
+                      {% set targetPhone = val %}
+                    {% endif %}
+                  {% endfor %}
+                {% endif %}
+              {% endfor %}
+              {% set phone = targetPhone | regexReplace('[^0-9]', '') | trim %}
+              {% set normalized = (phone | length == 10 ? '91' ~ phone : phone) %}
+              {{ {
+                "messaging_product": "whatsapp",
+                "to": normalized,
+                "type": "template",
+                "template": {
+                  "name": "hello_world",
+                  "language": {
+                    "code": "en_US"
+                  }
+                }
+              } | toJson }}
+
+          - id: mark_whatsapp_completed
+            type: io.kestra.plugin.graphql.Request
+            uri: "https://hms-api.drgodly.com/gql/fhir"
+            headers:
+              Authorization: "Bearer {{ kv('GRAPHQL_API_TOKEN') }}"
+            query: |
+              mutation UpdateNotice($id: String!, $input: FhirCommunicationPatchInput!) {
+                updateFhirCommunication(id: $id, input: $input) {
+                  id
+                  status
+                }
+              }
+            variables:
+              id: "{{ fromJson(item.value).id }}"
+              input:
+                status: "completed"
+                sent: "{{ now() }}"

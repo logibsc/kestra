@@ -1,31 +1,62 @@
 id: notification
 namespace: stage
-description: "Fetch FHIR R4 appointment notifications from GraphQL and trigger Gmail or WhatsApp when status is preparation."
+description: "Fetch FHIR R4 appointment notifications from GraphQL and trigger Gmail and/or WhatsApp."
 
 variables:
-  # Fallbacks if missing in payload
   default_email: "logi@openhealthagents.org"
   default_phone: "8220850596"
 
 tasks:
   # -------------------------------------------------------------
-  # 1. Fetch Waiting Communications from GraphQL Endpoint
+  # Authentication & Token Management
+  # -------------------------------------------------------------
+  - id: iam_sign_in
+    type: io.kestra.plugin.core.http.Request
+    uri: "https://iam.drgodly.com/api/auth/sign-in/email"
+    method: POST
+    contentType: application/json
+    body: >-
+      {{ {
+        'email': secret('IAM_SERVICE_EMAIL'),
+        'password': secret('IAM_SERVICE_PASSWORD')
+      } | toJson }}
+
+  - id: iam_get_token
+    type: io.kestra.plugin.core.http.Request
+    uri: "https://iam.drgodly.com/api/auth/token"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ fromJson(outputs.iam_sign_in.body).token }}"
+
+  - id: update_graphql_api_token
+    type: io.kestra.plugin.core.kv.Set
+    key: GRAPHQL_API_TOKEN
+    value: "{{ fromJson(outputs.iam_get_token.body).token }}"
+    kvType: STRING
+
+  # -------------------------------------------------------------
+  # 1. Fetch Waiting Communications
   # -------------------------------------------------------------
   - id: fetch_communications
     type: io.kestra.plugin.graphql.Request
     uri: "https://hms-api.drgodly.com/gql/fhir"
     headers:
       Authorization: "Bearer {{ kv('GRAPHQL_API_TOKEN') }}"
-    query: "query WaitingNotices { searchFhirCommunications(status: \"preparation\", count: 50, offset: 0, sort: \"_lastUpdated\", total: NONE, include: [\"Communication:recipient\"]) { communications { id status identifier { system value } medium { text coding { system code } } topic { text } payload { contentString } subject { reference } recipient { reference } about { reference } } included nextOffset } }"
+    query: 'query WaitingNotices { searchFhirCommunications(status: "preparation", count: 50, offset: 0, sort: "_lastUpdated", total: NONE, include: ["Communication:recipient"]) { communications { id status identifier { system value } medium { text coding { system code } } topic { text } payload { contentString } subject { reference } recipient { reference } about { reference } } included nextOffset } }'
 
   # -------------------------------------------------------------
-  # 2. Process Each Waiting Communication
+  # 2. Process Communications
   # -------------------------------------------------------------
   - id: process_communications
     type: io.kestra.plugin.core.flow.Loop
     concurrencyLimit: 1
     values: "{{ outputs.fetch_communications.body.searchFhirCommunications.communications ?? [] }}"
     errors:
+      - id: log_failure
+        type: io.kestra.plugin.core.log.Log
+        level: ERROR
+        message: "Failed processing communication {{ fromJson(item.value).id }}. Reverting status back to 'preparation'."
+
       - id: reset_to_preparation
         type: io.kestra.plugin.graphql.Request
         uri: "https://hms-api.drgodly.com/gql/fhir"
@@ -42,8 +73,62 @@ tasks:
           id: "{{ fromJson(item.value).id }}"
           input:
             status: "preparation"
+
     tasks:
-      # Mark as in-progress before sending
+      # Step A: Parse recipient and content once to avoid repetitive Jinja code
+      - id: parse_communication
+        type: io.kestra.plugin.core.debug.Return
+        format: >-
+          {% set msg = fromJson(item.value) %}
+          {% set pid = msg.recipient[0].reference | split('/') | last %}
+          {% set targetEmail = vars.default_email %}
+          {% set targetPhone = vars.default_phone %}
+          {% for p in outputs.fetch_communications.body.searchFhirCommunications.included ?? [] %}
+            {% if p.resourceType == 'Patient' and p.id == pid %}
+              {% for t in p.telecom ?? [] %}
+                {% set sys = t contains 'system' ? t.system : '' %}
+                {% set use = t contains 'use' ? t.use : '' %}
+                {% set val = t contains 'value' ? t.value : '' %}
+                {% if sys == 'email' and use != 'old' and val %}
+                  {% set targetEmail = val | trim %}
+                {% endif %}
+                {% if sys == 'phone' and use != 'old' and val %}
+                  {% set targetPhone = val %}
+                {% endif %}
+              {% endfor %}
+            {% endif %}
+          {% endfor %}
+          {% set phone = targetPhone | regexReplace('[^0-9]', '') | trim %}
+          {% set normalizedPhone = (phone | length == 10 ? '91' ~ phone : phone) %}
+          {% set mediumStr = msg.medium | toJson %}
+          {% set html = msg.payload[0].contentString ?? '' %}
+          {% set text = msg.payload[1].contentString ?? msg.payload[0].contentString ?? '' %}
+          {{ {
+            'id': msg.id,
+            'patient_id': pid,
+            'email': targetEmail,
+            'phone': normalizedPhone,
+            'is_email': (mediumStr contains 'EMAILWRIT'),
+            'is_whatsapp': (mediumStr contains 'WhatsApp'),
+            'subject': msg.topic.text ?? 'Appointment Notification',
+            'html_body': html,
+            'text_body': text
+          } | toJson }}
+
+      # Step B: Log parsed details
+      - id: log_communication_details
+        type: io.kestra.plugin.core.log.Log
+        message:
+          - "--------------------------------------------------"
+          - "Processing Communication ID: {{ fromJson(outputs.parse_communication.value).id }}"
+          - "Patient ID: {{ fromJson(outputs.parse_communication.value).patient_id }}"
+          - "Target Email: {{ fromJson(outputs.parse_communication.value).email }} (Send Email: {{ fromJson(outputs.parse_communication.value).is_email }})"
+          - "Target Phone: {{ fromJson(outputs.parse_communication.value).phone }} (Send WhatsApp: {{ fromJson(outputs.parse_communication.value).is_whatsapp }})"
+          - "Subject: {{ fromJson(outputs.parse_communication.value).subject }}"
+          - "Content: {{ fromJson(outputs.parse_communication.value).text_body }}"
+          - "--------------------------------------------------"
+
+      # Step C: Mark in-progress
       - id: mark_in_progress
         type: io.kestra.plugin.graphql.Request
         uri: "https://hms-api.drgodly.com/gql/fhir"
@@ -57,16 +142,16 @@ tasks:
             }
           }
         variables:
-          id: "{{ fromJson(item.value).id }}"
+          id: "{{ fromJson(outputs.parse_communication.value).id }}"
           input:
             status: "in-progress"
 
       # ---------------------------------------------------------
-      # Branch 1: Email (Gmail)
+      # Channel 1: Gmail
       # ---------------------------------------------------------
       - id: check_and_send_email
         type: io.kestra.plugin.core.flow.If
-        condition: "{{ fromJson(item.value).medium[0].coding[0].code == 'EMAILWRIT' }}"
+        condition: "{{ fromJson(outputs.parse_communication.value).is_email }}"
         then:
           - id: send_gmail
             type: io.kestra.plugin.googleworkspace.mail.Send
@@ -74,51 +159,21 @@ tasks:
             clientSecret: "{{ secret('GMAIL_CLIENT_SECRET') }}"
             refreshToken: "{{ secret('GMAIL_REFRESH_TOKEN') }}"
             to:
-              - >-
-                {% set msg = fromJson(item.value) %}
-                {% set pid = msg.recipient[0].reference | split('/') | last %}
-                {% set targetEmail = vars.default_email %}
-                {% for p in outputs.fetch_communications.body.searchFhirCommunications.included ?? [] %}
-                  {% if p.resourceType == 'Patient' and p.id == pid %}
-                    {% for t in p.telecom ?? [] %}
-                      {% set sys = t contains 'system' ? t.system : '' %}
-                      {% set use = t contains 'use' ? t.use : '' %}
-                      {% set val = t contains 'value' ? t.value : '' %}
-                      {% if sys == 'email' and use != 'old' and val %}
-                        {% set targetEmail = val | trim %}
-                      {% endif %}
-                    {% endfor %}
-                  {% endif %}
-                {% endfor %}
-                {{ targetEmail }}
-            subject: "{{ fromJson(item.value).topic.text ?? 'Appointment Notification' }}"
-            htmlBody: "{{ fromJson(item.value).payload[0].contentString ?? '' }}"
-            textBody: "{{ fromJson(item.value).payload[1].contentString ?? fromJson(item.value).payload[0].contentString ?? '' }}"
+              - "{{ fromJson(outputs.parse_communication.value).email }}"
+            subject: "{{ fromJson(outputs.parse_communication.value).subject }}"
+            htmlBody: "{{ fromJson(outputs.parse_communication.value).html_body }}"
+            textBody: "{{ fromJson(outputs.parse_communication.value).text_body }}"
 
-          - id: mark_email_completed
-            type: io.kestra.plugin.graphql.Request
-            uri: "https://hms-api.drgodly.com/gql/fhir"
-            headers:
-              Authorization: "Bearer {{ kv('GRAPHQL_API_TOKEN') }}"
-            query: |
-              mutation UpdateNotice($id: String!, $input: FhirCommunicationPatchInput!) {
-                updateFhirCommunication(id: $id, input: $input) {
-                  id
-                  status
-                }
-              }
-            variables:
-              id: "{{ fromJson(item.value).id }}"
-              input:
-                status: "completed"
-                sent: "{{ now() }}"
+          - id: log_email_sent
+            type: io.kestra.plugin.core.log.Log
+            message: "Email successfully sent to {{ fromJson(outputs.parse_communication.value).email }}."
 
       # ---------------------------------------------------------
-      # Branch 2: WhatsApp Cloud API
+      # Channel 2: WhatsApp Cloud API
       # ---------------------------------------------------------
       - id: check_and_send_whatsapp
         type: io.kestra.plugin.core.flow.If
-        condition: "{{ fromJson(item.value).medium[0].text == 'WhatsApp' }}"
+        condition: "{{ fromJson(outputs.parse_communication.value).is_whatsapp }}"
         then:
           - id: send_whatsapp
             type: io.kestra.plugin.core.http.Request
@@ -128,49 +183,42 @@ tasks:
             headers:
               Authorization: "Bearer {{ secret('WHATSAPP_TOKEN') }}"
             body: >-
-              {% set msg = fromJson(item.value) %}
-              {% set pid = msg.recipient[0].reference | split('/') | last %}
-              {% set targetPhone = vars.default_phone %}
-              {% for p in outputs.fetch_communications.body.searchFhirCommunications.included ?? [] %}
-                {% if p.resourceType == 'Patient' and p.id == pid %}
-                  {% for t in p.telecom ?? [] %}
-                    {% set sys = t contains 'system' ? t.system : '' %}
-                    {% set use = t contains 'use' ? t.use : '' %}
-                    {% set val = t contains 'value' ? t.value : '' %}
-                    {% if sys == 'phone' and use != 'old' and val %}
-                      {% set targetPhone = val %}
-                    {% endif %}
-                  {% endfor %}
-                {% endif %}
-              {% endfor %}
-              {% set phone = targetPhone | regexReplace('[^0-9]', '') | trim %}
-              {% set normalized = (phone | length == 10 ? '91' ~ phone : phone) %}
               {{ {
                 "messaging_product": "whatsapp",
-                "to": normalized,
-                "type": "template",
-                "template": {
-                  "name": "hello_world",
-                  "language": {
-                    "code": "en_US"
-                  }
+                "recipient_type": "individual",
+                "to": fromJson(outputs.parse_communication.value).phone,
+                "type": "text",
+                "text": {
+                  "preview_url": false,
+                  "body": fromJson(outputs.parse_communication.value).text_body
                 }
               } | toJson }}
 
-          - id: mark_whatsapp_completed
-            type: io.kestra.plugin.graphql.Request
-            uri: "https://hms-api.drgodly.com/gql/fhir"
-            headers:
-              Authorization: "Bearer {{ kv('GRAPHQL_API_TOKEN') }}"
-            query: |
-              mutation UpdateNotice($id: String!, $input: FhirCommunicationPatchInput!) {
-                updateFhirCommunication(id: $id, input: $input) {
-                  id
-                  status
-                }
-              }
-            variables:
-              id: "{{ fromJson(item.value).id }}"
-              input:
-                status: "completed"
-                sent: "{{ now() }}"
+          - id: log_whatsapp_sent
+            type: io.kestra.plugin.core.log.Log
+            message: "WhatsApp message sent to {{ fromJson(outputs.parse_communication.value).phone }}. Meta Response: {{ outputs.send_whatsapp.body }}"
+
+      # ---------------------------------------------------------
+      # Step D: Mark Completed (Runs ONLY if all sends succeed)
+      # ---------------------------------------------------------
+      - id: mark_completed
+        type: io.kestra.plugin.graphql.Request
+        uri: "https://hms-api.drgodly.com/gql/fhir"
+        headers:
+          Authorization: "Bearer {{ kv('GRAPHQL_API_TOKEN') }}"
+        query: |
+          mutation UpdateNotice($id: String!, $input: FhirCommunicationPatchInput!) {
+            updateFhirCommunication(id: $id, input: $input) {
+              id
+              status
+            }
+          }
+        variables:
+          id: "{{ fromJson(outputs.parse_communication.value).id }}"
+          input:
+            status: "completed"
+            sent: "{{ now() }}"
+
+      - id: log_completed
+        type: io.kestra.plugin.core.log.Log
+        message: "Communication ID {{ fromJson(outputs.parse_communication.value).id }} marked as COMPLETED."
